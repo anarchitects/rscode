@@ -635,7 +635,7 @@ pub struct Workbench {
     /// `moved_view_panes`: reads happen from `&self`.
     movable_views_cache: std::cell::RefCell<Option<Rc<[view_locations::MovableView]>>>,
     /// StorageScope.APPLICATION: the default profile's storage, the same as `profile_storage` in that profile.
-    application_storage: Arc<Mutex<Storage>>,
+    pub(crate) application_storage: Arc<Mutex<Storage>>,
     /// StorageScope.WORKSPACE of the opened folder, shared with the extension host's MainThreadStorage.
     pub(crate) workspace_storage: Arc<Mutex<Storage>>,
     pub(crate) user_data_profiles: user_data_profile::UserDataProfiles,

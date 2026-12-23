@@ -2,6 +2,14 @@ const vscode = require('vscode');
 
 exports.activate = context => {
 	let session, removed, registration, changes, revokeDuringCreation;
+	const phase = process.env.RSCODE_TEST_AUTH_PHASE;
+	if (phase && phase !== 'lifecycle') {
+		// Each host sees a new session for the same provider account.
+		session = {
+			id: phase, scopes: ['read'], account: { id: 'persistent', label: 'Persistent' },
+			accessToken: 'synthetic-only', refreshToken: 'synthetic-private'
+		};
+	}
 	const lookups = [];
 	async function removeSession() {
 		removed = session;

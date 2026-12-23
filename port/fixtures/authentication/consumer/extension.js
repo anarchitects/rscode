@@ -15,9 +15,37 @@ async function observe(label, action) {
 	return result;
 }
 
-exports.activate = async () => {
+async function checkPersistence(phase, extension, context) {
+	const silent = await get({ silent: true });
+	assert.equal(extension.isActive, true);
+	const provider = extension.exports;
+	if (phase === 'revoked') {
+		assert.equal(silent, undefined);
+		assert.equal((await auth.getAccounts('synthetic'))[0].id, 'persistent');
+		return;
+	}
+	if (phase === 'grant') {
+		assert.equal(silent, undefined);
+	} else {
+		assert.equal(silent?.id, phase);
+	}
+	assert.equal((await get({ createIfNone: true })).id, phase);
+	assert.equal(await provider.asOtherExtension({ silent: true }), undefined);
+	if (phase === 'window') {
+		await assert.rejects(provider.asOtherExtension({ createIfNone: true }), /did not consent/);
+		context.subscriptions.push(vscode.commands.registerCommand('test.isRevoked', async () => (await get({ silent: true })) === undefined));
+	} else if (phase === 'remove') {
+		await observe('Synthetic', provider.remove);
+	}
+}
+
+exports.activate = async context => {
 	const extension = vscode.extensions.getExtension('test.provider');
 	assert.equal(extension.isActive, false);
+	const phase = process.env.RSCODE_TEST_AUTH_PHASE;
+	if (phase && phase !== 'lifecycle') {
+		return checkPersistence(phase, extension, context);
+	}
 	assert.equal(await get({ _workbenchOnly: true }), undefined);
 	if (process.env.RSCODE_TEST_AUTHENTICATION === '0') {
 		assert.equal(await get({ createIfNone: true }), undefined);

@@ -18,7 +18,7 @@ use exthost::main_thread_storage::MainThreadStorage;
 use exthost::main_thread_workspace::MainThreadWorkspace;
 use exthost::rpc::Arg;
 use exthost::scan::ScannedExtension;
-use exthost::session::{Session, SessionPaths, init_data, workspace_data};
+use exthost::session::{AuthenticationAccess, Revocations, Session, SessionPaths, init_data, workspace_data};
 use exthost::{ExtensionHost, HostOptions, Inbox, Runtime, WakingSender};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -70,6 +70,11 @@ impl HostStart {
     }
 }
 
+#[derive(Default)]
+struct AuthenticationRevocations(Arc<Mutex<Revocations>>);
+
+impl gpui::Global for AuthenticationRevocations {}
+
 impl Workbench {
     /// Runs the host of `start` with the window's running extensions, settings, storage, trust and workspace as they
     /// are now. The receiver fires when its eager extensions activated.
@@ -89,6 +94,10 @@ impl Workbench {
             extensions: self.extensions.clone(),
             settings: self.settings.clone(),
             storage: MainThreadStorage { profile: self.profile_storage.clone(), workspace: self.workspace_storage.clone() },
+            authentication_access: AuthenticationAccess {
+                storage: self.application_storage.clone(),
+                revocations: cx.default_global::<AuthenticationRevocations>().0.clone(),
+            },
             workspace_trusted: self.workspace_trust.is_trusted(),
             workspace: self.workspace().cloned(),
             development,
@@ -168,6 +177,7 @@ struct WindowState {
     extensions: Vec<ScannedExtension>,
     settings: Arc<Mutex<Settings>>,
     storage: MainThreadStorage,
+    authentication_access: AuthenticationAccess,
     workspace_trusted: bool,
     workspace: Option<Workspace>,
     development: Option<ExtensionDevelopment>,
@@ -197,7 +207,7 @@ fn run_extension_host(
     status: &UnboundedSender<String>,
     shutdown: &exthost::HostShutdown,
 ) -> anyhow::Result<()> {
-    let WindowState { launch, app_root, extensions, settings, mut storage, workspace_trusted, workspace, development, host_debug, watch_errors, file_changes } = window_state;
+    let WindowState { launch, app_root, extensions, settings, mut storage, authentication_access, workspace_trusted, workspace, development, host_debug, watch_errors, file_changes } = window_state;
     let user_data = launch.user_data;
     let paths = SessionPaths { app_root: &app_root, user_data: &user_data, workspace: workspace.as_ref() };
     let extension_tests = development.as_ref().is_some_and(|development| development.tests_path.is_some());
@@ -237,6 +247,7 @@ fn run_extension_host(
     session.workspace = Some(MainThreadWorkspace::new(folders, settings.clone(), &app_root, waker));
     session.configuration = Some(MainThreadConfiguration::new(settings, development.is_some()));
     session.storage = Some(storage);
+    session.authentication_access = Some(authentication_access);
     session.workspace_trusted = workspace_trusted;
     // secrets.ts: without encryption the secret storage falls back to memory.
     session.secrets = Some(match extension_tests {

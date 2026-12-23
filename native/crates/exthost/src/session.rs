@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::console::format_console_entry;
 use crate::main_thread::{self, MainThread, PathOf, Waiting};
 use crate::main_thread_authentication::Authentication;
+pub use crate::main_thread_authentication::{AuthenticationAccess, Revocations};
 use crate::main_thread_configuration::MainThreadConfiguration;
 use crate::main_thread_files::MainThreadFiles;
 use crate::main_thread_workspace::{MainThreadWorkspace, Outgoing};
@@ -263,6 +264,8 @@ pub struct Session {
     pub configuration: Option<MainThreadConfiguration>,
     /// Extension state on disk; without it `globalState` and `workspaceState` start empty and are not kept.
     pub storage: Option<MainThreadStorage>,
+    /// Application-wide authentication consent. Only the default profile shares this with globalState.
+    pub authentication_access: Option<AuthenticationAccess>,
     /// Extension secrets; without it every MainThreadSecretState call answers `undefined`.
     pub secrets: Option<MainThreadSecretState>,
     /// The disk and its watchers; without it file calls answer `undefined` and no file events reach the host.
@@ -314,6 +317,7 @@ impl Session {
             extension_tests_req: None,
             configuration: None,
             storage: None,
+            authentication_access: None,
             secrets: None,
             files: None,
             workspace: None,

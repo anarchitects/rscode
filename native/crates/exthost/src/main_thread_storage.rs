@@ -84,6 +84,11 @@ impl MainThreadStorage {
             _ => &Value::Null,
         };
         let shared = arg(0).as_bool() == Some(true);
+        // The default profile and application storage share a database. globalState must never expose
+        // or alter the workbench's consent records, even if a caller supplies a bogus extension id.
+        if arg(1).as_str().is_some_and(|id| id.starts_with(crate::main_thread_authentication::ACCESS_PREFIX)) {
+            return Reply::Empty;
+        }
         let mut profile = self.profile.lock().unwrap();
         let mut workspace = self.workspace.lock().unwrap();
         let storage = if shared { &mut *profile } else { &mut *workspace };
@@ -134,6 +139,21 @@ fn workspace_storage(user_data: &Path, id: &str) -> std::io::Result<std::path::P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_state_cannot_read_or_overwrite_authentication_access() {
+        let mut host = MainThreadStorage::in_memory();
+        let key = format!("{}account", crate::main_thread_authentication::ACCESS_PREFIX);
+        host.profile.lock().unwrap().set(&key, "original".into());
+        let mut args = vec![Arg::Json(json!(true)), Arg::Json(json!(key))];
+        assert_eq!(host.serve("$initializeExtensionStorage", &args), Reply::Empty);
+        for value in [json!({"allowed":true}), Value::Null] {
+            args.truncate(2);
+            args.push(Arg::Json(value));
+            host.serve("$setValue", &args);
+            assert_eq!(host.profile.lock().unwrap().get(&key), Some("original"));
+        }
+    }
 
     /// rscode#240: workspace.ts `toWorkspaceIdentifier` names an empty window's workspace after its backup folder, so
     /// its workspace state (the editor part's memento, the view states, the layout) is in

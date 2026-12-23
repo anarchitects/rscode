@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, ErrorCode, ffi, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, ffi, params};
 
 pub mod profiles;
 pub mod state;
@@ -82,6 +82,56 @@ impl Storage {
 
     pub fn get(&self, key: &str) -> Option<&str> {
         self.items.get(key).map(String::as_str)
+    }
+
+    /// One current item across windows. Never return a cached permission if the database is unavailable.
+    pub fn get_current(&mut self, key: &str) -> Option<String> {
+        if self.path.is_none() {
+            return self.get(key).map(str::to_owned);
+        }
+        let result = query_item(self.connection.as_ref()?, key);
+        self.check(result, "getCurrent()").flatten()
+    }
+
+    /// Merge a shared item with the latest committed value. A failed operation must not replay over
+    /// another window's later change. Use only for keys managed exclusively through this method.
+    pub fn update_current(&mut self, key: &str, update: impl FnOnce(Option<&str>) -> Option<String>) -> bool {
+        let next = if self.path.is_none() {
+            update(self.get(key))
+        } else {
+            let Some(connection) = self.connection.as_mut() else { return false };
+            let result = (|| {
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let next = update(query_item(&tx, key)?.as_deref());
+                match &next {
+                    Some(value) => write_item(&tx, key, value)?,
+                    None => delete_item(&tx, key)?,
+                };
+                tx.commit()?;
+                Ok(next)
+            })();
+            let Some(next) = self.check(result, "updateCurrent()") else { return false };
+            next
+        };
+        match next {
+            Some(value) => self.take_written(key, value),
+            None => {
+                self.items.remove(key);
+                self.pending_writes.remove(key);
+            }
+        }
+        true
+    }
+
+    /// Revoke even if this window never cached the item. Unlike a failed grant, a failed
+    /// deletion must be retried on the next write or close (with the closing busy timeout).
+    pub fn delete_current(&mut self, key: &str) -> bool {
+        if self.update_current(key, |_| None) {
+            return true;
+        }
+        self.items.remove(key);
+        self.pending_writes.insert(key.to_owned(), None);
+        false
     }
 
     pub fn items(&self) -> impl Iterator<Item = (&str, &String)> {
@@ -254,7 +304,11 @@ impl Drop for Storage {
 /// changes; `None` when the file or the key is missing or the database is locked.
 pub fn read_item(path: &Path, key: &str) -> Option<String> {
     let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
-    connection.query_row("SELECT value FROM ItemTable WHERE key = ?1", params![key], |row| row.get_ref(0).map(text)).ok()
+    query_item(&connection, key).ok().flatten()
+}
+
+fn query_item(connection: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    connection.query_row("SELECT value FROM ItemTable WHERE key = ?1", params![key], |row| row.get_ref(0).map(text)).optional()
 }
 
 fn lock_file(path: &Path) -> std::io::Result<fs::File> {
@@ -426,6 +480,25 @@ mod tests {
 
     fn sample_items() -> Vec<(String, String)> {
         vec![("foo".into(), "bar".into()), ("some/foo/path".into(), "some/bar/path".into()), (r#"{"foo":"bar"}"#.into(), r#"{"bar":"foo"}"#.into())]
+    }
+
+    #[test]
+    fn current_items_merge_across_windows_and_never_replay_failed_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.vscdb");
+        let mut a = Storage::open(&path);
+        let mut b = Storage::open(&path);
+        assert!(a.update_current("access", |_| Some("a".into())));
+        assert!(b.update_current("access", |old| Some(format!("{}b", old.unwrap()))));
+        assert_eq!(a.get_current("access").as_deref(), Some("ab"));
+        let lock = Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(a.get_current("access").is_none());
+        assert!(!a.update_current("access", |_| Some("stale".into())));
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert!(b.update_current("access", |_| None));
+        drop(a);
+        assert!(b.get_current("access").is_none());
     }
 
     fn insert(storage: &mut Storage, items: &[(String, String)]) {

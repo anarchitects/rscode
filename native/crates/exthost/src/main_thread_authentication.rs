@@ -1,10 +1,13 @@
 //! Scope-based subset of workbench/api/browser/mainThreadAuthentication.ts and
 //! workbench/services/authentication/browser/authenticationService.ts (rscode#530).
-//! The host owns the tokens. A window remembers only registrations and the identities it approved.
+//! Registrations live in one window. Only access decisions go to application storage.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, Weak};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use storage::Storage;
 
 use crate::main_thread::serialized_error;
 use crate::rpc::{Arg, Message, Reply};
@@ -14,6 +17,8 @@ const HOST: &str = "ExtHostAuthentication";
 const INVALID: &str = "Invalid authentication request.";
 const STALE: &str = "Authentication provider or session changed.";
 const FAILED: &str = "Authentication provider request failed.";
+const UNAVAILABLE: &str = "Unable to update authentication access.";
+pub(crate) const ACCESS_PREFIX: &str = "authentication/";
 
 #[derive(Default)]
 pub(crate) struct Authentication {
@@ -27,15 +32,110 @@ struct Provider {
     // The host's registration request id distinguishes successive owners of the same provider id.
     registration: u32,
     changes: u64,
-    grants: HashSet<Grant>,
 }
 
-#[derive(Hash, PartialEq, Eq)]
 struct Grant {
-    extension: String,
     account: String,
-    session: String,
     scopes: Vec<String>,
+}
+
+// authenticationAccessService.ts::updateAllowedExtensions, with an explicit scope set for each
+// approval. The tuple keeps provider/account pairs containing hyphens distinct (port/notes.md).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AllowedExtension {
+    id: String,
+    name: String,
+    allowed: bool,
+    provider_label: String,
+    scopes: Vec<String>,
+}
+
+fn access_key(provider: &str, account: &str) -> String {
+    format!("{ACCESS_PREFIX}{}", json!([provider, account]))
+}
+
+fn allowed_extensions(raw: Option<&str>) -> Vec<AllowedExtension> {
+    raw.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
+}
+
+/// Application storage is opened per window. Sign-out must also invalidate consent that is
+/// still in flight in other windows, including creation before the account id is known.
+pub struct AuthenticationAccess {
+    pub storage: Arc<Mutex<Storage>>,
+    pub revocations: Arc<Mutex<Revocations>>,
+}
+
+#[derive(Default)]
+pub struct Revocations {
+    generation: HashMap<String, u64>,
+    pending: HashMap<String, Weak<Mutex<Storage>>>,
+}
+
+impl AuthenticationAccess {
+    fn generation(&self, id: &str) -> u64 {
+        self.revocations.lock().unwrap().generation.get(id).copied().unwrap_or_default()
+    }
+
+    fn revoke(&self, id: &str, account: &str) -> bool {
+        let key = access_key(id, account);
+        let mut state = self.revocations.lock().unwrap();
+        *state.generation.entry(id.into()).or_default() += 1;
+        state.delete(&self.storage, &key)
+    }
+}
+
+impl Revocations {
+    // A busy writer can leave the old row readable. Keep denying it across windows. Retry
+    // through the original connection so its queued deletion cannot erase a later approval.
+    fn delete(&mut self, storage: &Arc<Mutex<Storage>>, key: &str) -> bool {
+        let owner = self.pending.get(key).and_then(Weak::upgrade);
+        let storage = owner.as_ref().unwrap_or(storage);
+        if storage.lock().unwrap().delete_current(key) {
+            self.pending.remove(key);
+            return true;
+        }
+        self.pending.insert(key.into(), Arc::downgrade(storage));
+        false
+    }
+}
+
+impl Grant {
+    fn allowed(&self, access: Option<&AuthenticationAccess>, id: &str, provider: &Provider, request: &Request) -> bool {
+        let Some(access) = access else { return false };
+        let key = access_key(id, &self.account);
+        let mut state = access.revocations.lock().unwrap();
+        if state.pending.contains_key(&key) {
+            state.delete(&access.storage, &key);
+            return false;
+        }
+        let value = access.storage.lock().unwrap().get_current(&key);
+        let entries = allowed_extensions(value.as_deref());
+        let mut matching = entries.iter().filter(|entry| entry.id == request.extension && entry.provider_label == provider.label && entry.scopes == self.scopes);
+        matching.next().is_some_and(|entry| entry.allowed) && matching.next().is_none()
+    }
+
+    fn remember(self, access: Option<&AuthenticationAccess>, id: &str, provider: &Provider, request: &Request) -> Result<(), &'static str> {
+        let access = access.ok_or(UNAVAILABLE)?;
+        let key = access_key(id, &self.account);
+        let mut state = access.revocations.lock().unwrap();
+        if state.generation.get(id).copied().unwrap_or_default() != request.generation {
+            return Err(STALE);
+        }
+        if state.pending.contains_key(&key) && !state.delete(&access.storage, &key) {
+            return Err(UNAVAILABLE);
+        }
+        let saved = access.storage.lock().unwrap().update_current(&key, |raw| {
+            let mut entries = allowed_extensions(raw);
+            entries.retain(|entry| entry.id != request.extension || entry.scopes != self.scopes);
+            entries.push(AllowedExtension {
+                id: request.extension.clone(), name: request.name.clone(), allowed: true,
+                provider_label: provider.label.clone(), scopes: self.scopes,
+            });
+            Some(json!(entries).to_string())
+        });
+        saved.then_some(()).ok_or(UNAVAILABLE)
+    }
 }
 
 struct Pending {
@@ -61,10 +161,12 @@ enum Operation {
 
 struct Request {
     extension: String,
+    name: String,
     scopes: Vec<String>,
     account: Option<Value>,
     interactive: bool,
     force: bool,
+    generation: u64,
 }
 
 fn text(value: &Value) -> Result<&str, &'static str> {
@@ -94,7 +196,7 @@ fn public_session(value: &Value) -> Result<Value, &'static str> {
 impl Request {
     // prepareSessionRequest: never pass through an extension's workbench-only options.
     fn parse(args: &[Value]) -> Result<Self, &'static str> {
-        let [_, requested, extension, _, options] = args else { return Err(INVALID) };
+        let [_, requested, extension, name, options] = args else { return Err(INVALID) };
         let flag = |key: &str| match options.get(key) {
             None | Some(Value::Bool(false)) => Ok(false),
             Some(Value::Bool(true)) | Some(Value::Object(_)) => Ok(true),
@@ -112,10 +214,12 @@ impl Request {
         }
         Ok(Self {
             extension: text(extension)?.to_lowercase(),
+            name: text(name)?.into(),
             scopes: scopes(requested)?,
             account: options.get("account").map(account).transpose()?,
             interactive,
             force,
+            generation: 0,
         })
     }
 
@@ -140,7 +244,8 @@ impl Request {
             return Err(FAILED);
         }
         text(&session["accessToken"])?;
-        Ok(Grant { extension: self.extension.clone(), account: text(&account["id"])?.into(), session: text(&session["id"])?.into(), scopes: returned })
+        text(&session["id"])?;
+        Ok(Grant { account: text(&account["id"])?.into(), scopes: returned })
     }
 }
 
@@ -159,7 +264,7 @@ impl Session {
             if auth.providers.contains_key(id) {
                 return Err("Authentication provider already registered.");
             }
-            auth.providers.insert(id.into(), Provider { label: text(&first["label"])?.into(), registration: caller, changes: 0, grants: HashSet::new() });
+            auth.providers.insert(id.into(), Provider { label: text(&first["label"])?.into(), registration: caller, changes: 0 });
             self.reply(caller, Ok(Value::Null));
             return Ok(());
         }
@@ -179,18 +284,32 @@ impl Session {
             "$sendDidChangeSessions" => {
                 if let Some(provider) = auth.providers.get_mut(id) {
                     let event = args.get(1).ok_or(INVALID)?;
+                    let mut failure = None;
                     for removed in event["removed"].as_array().into_iter().flatten() {
-                        let Some(session) = removed["id"].as_str() else { continue };
-                        provider.grants.retain(|grant| grant.session != session);
-                        // A provider can remove the old session while creating a new one. Reject only a
-                        // reply that still names a removed session, even if it had no grant at removal.
-                        for call in auth.pending.values_mut().filter(|call| call.provider == id) {
-                            call.removed.insert(session.into());
+                        if let Ok(session) = text(&removed["id"]) {
+                            for call in auth.pending.values_mut().filter(|call| call.provider == id) {
+                                call.removed.insert(session.into());
+                            }
+                        } else {
+                            failure = Some(INVALID);
+                        }
+                        // Without an Accounts menu, a provider's sign-out is the revocation signal.
+                        // A token replacement can remove and add a session for one account together.
+                        let Ok(account) = text(&removed["account"]["id"]) else {
+                            failure = Some(INVALID);
+                            continue;
+                        };
+                        let replaced = event["added"].as_array().into_iter().flatten().any(|s| s["account"]["id"] == account);
+                        if !replaced && let Some(access) = &self.authentication_access && !access.revoke(id, account) {
+                            failure = Some(UNAVAILABLE);
                         }
                     }
                     provider.changes += 1;
                     let label = json!(provider.label);
                     self.notify(HOST, "$onDidChangeAuthenticationSessions", vec![json!(id), label]);
+                    if let Some(error) = failure {
+                        return Err(error);
+                    }
                 }
                 self.reply(caller, Ok(Value::Null));
                 return Ok(());
@@ -206,7 +325,10 @@ impl Session {
             _ if !auth.providers.contains_key(id) => return Err("No authentication provider is currently registered."),
             "$getAccounts" => (self.send_request(HOST, "$getSessions", vec![Arg::Json(json!(id)), Arg::Undefined, Arg::Json(json!({}))]), Operation::Accounts),
             "$getSession" => {
-                let request = Request::parse(args)?;
+                let mut request = Request::parse(args)?;
+                if let Some(access) = &self.authentication_access {
+                    request.generation = access.generation(id);
+                }
                 if !self.extensions.contains_key(&request.extension) {
                     return Err(INVALID);
                 }
@@ -258,7 +380,7 @@ impl Session {
                 return Ok(Some(Value::Array(accounts)));
             }
             Operation::Create(request) => {
-                provider.grants.insert(request.grant(&value)?);
+                request.grant(&value)?.remember(self.authentication_access.as_ref(), &id, provider, &request)?;
                 return public_session(&value).map(Some);
             }
             Operation::Lookup(request) => request,
@@ -273,7 +395,7 @@ impl Session {
             _ if !request.interactive => return Ok(Some(Value::Null)),
             _ => return Err("Account selection is unavailable."),
         };
-        if let Some((session, grant)) = &existing && provider.grants.contains(grant) {
+        if let Some((session, grant)) = &existing && grant.allowed(self.authentication_access.as_ref(), &id, provider, &request) {
             return public_session(session).map(Some);
         }
         if !request.interactive {
@@ -294,6 +416,7 @@ impl Session {
         if let Some(account) = existing.as_ref().map(|(session, _)| &session["account"]).or(request.account.as_ref()) {
             detail.push_str(&format!("\nAccount: {:?} ({:?})", text(&account["label"])?, text(&account["id"])?));
         }
+        detail.push_str("\nAllow access to this account for these scopes in all windows.");
         let args = vec![json!(1), json!(message), json!({"modal": true, "detail": detail}), json!([{"title": "Allow", "handle": 0}])];
         self.authentication.prompting = true;
         let answer = self.ask_workbench("MainThreadMessageService", "$showMessage", args);
@@ -304,7 +427,7 @@ impl Session {
         // ask_workbench pumps: the provider or session may have disappeared while the dialog was open.
         let provider = self.authentication.providers.get_mut(&id).filter(|p| p.registration == registration && p.changes == changes).ok_or(STALE)?;
         if let Some((session, grant)) = existing {
-            provider.grants.insert(grant);
+            grant.remember(self.authentication_access.as_ref(), &id, provider, &request)?;
             // Gaining access to an existing session changes what this extension can see.
             let args = vec![json!(id), json!(provider.label), json!([request.extension])];
             self.notify(HOST, "$onDidChangeAuthenticationSessions", args);
@@ -344,6 +467,81 @@ mod tests {
     }
 
     #[test]
+    fn only_a_single_explicit_matching_approval_can_be_reused() {
+        let access = AuthenticationAccess { storage: Arc::new(Mutex::new(Storage::in_memory())), revocations: Arc::default() };
+        let provider = Provider { label: "Test".into(), registration: 1, changes: 0 };
+        let mut consumer = request(json!({}));
+        let grant = || request(json!({})).grant(&session()).unwrap();
+        grant().remember(Some(&access), "test", &provider, &consumer).unwrap();
+        assert!(grant().allowed(Some(&access), "test", &provider, &consumer));
+        assert!(!grant().allowed(Some(&access), "other", &provider, &consumer));
+        assert!(!Grant { account: "other".into(), ..grant() }.allowed(Some(&access), "test", &provider, &consumer));
+        assert!(!Grant { scopes: vec!["profile".into()], ..grant() }.allowed(Some(&access), "test", &provider, &consumer));
+        assert_ne!(access_key("a-b", "c"), access_key("a", "b-c"));
+        consumer.extension = "test.other".into();
+        assert!(!grant().allowed(Some(&access), "test", &provider, &consumer));
+        grant().remember(Some(&access), "test", &provider, &consumer).unwrap();
+        assert!(grant().allowed(Some(&access), "test", &provider, &request(json!({}))));
+        let key = access_key("test", "account");
+        let raw = access.storage.lock().unwrap().get_current(&key).unwrap();
+        let mut entries = allowed_extensions(Some(&raw));
+        entries[1].allowed = false;
+        for value in [json!(entries).to_string(), raw.replace("true", "null"), "broken".into()] {
+            assert!(access.storage.lock().unwrap().update_current(&key, |_| Some(value)));
+            assert!(!grant().allowed(Some(&access), "test", &provider, &consumer));
+        }
+    }
+
+    #[test]
+    fn sign_out_during_a_locked_write_invalidates_consent_and_pending_creation_in_other_windows() {
+        let dir = std::env::temp_dir().join(format!("rscode-auth-revoke-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("state.vscdb");
+        let mut writer = Storage::open(&path);
+        let revocations: Arc<Mutex<Revocations>> = Arc::default();
+        let window = || {
+            let (host, peer) = ExtensionHost::silent(Inbox::default());
+            let mut bridge = Session::new(host);
+            bridge.authentication_access = Some(AuthenticationAccess { storage: Arc::new(Mutex::new(Storage::open(&path))), revocations: revocations.clone() });
+            bridge.start_authentication(1, "$registerAuthenticationProvider", &[json!({"id":"test","label":"Test"})]).unwrap();
+            (bridge, peer)
+        };
+        let (mut first, _peer) = window();
+        let (mut second, _other_peer) = window();
+        let consumer = request(json!({"createIfNone":true}));
+        consumer.grant(&session()).unwrap().remember(first.authentication_access.as_ref(), "test", &first.authentication.providers["test"], &consumer).unwrap();
+        let pending = Pending { caller: 2, provider: "test".into(), registration: 1, removed: HashSet::new(), operation: Operation::Create(consumer) };
+        let can_read = |bridge: &Session| {
+            let lookup = request(json!({"silent":true}));
+            lookup.grant(&session()).unwrap().allowed(bridge.authentication_access.as_ref(), "test", &bridge.authentication.providers["test"], &lookup)
+        };
+        assert!(can_read(&second));
+        assert!(writer.update_current("unrelated", |_| {
+            let args = [json!("test"), json!({"removed":[{"id":"malformed"}, session()]})];
+            assert_eq!(second.start_authentication(3, "$sendDidChangeSessions", &args), Err(UNAVAILABLE));
+            assert_eq!(second.authentication.providers["test"].changes, 1);
+            assert!(!can_read(&first));
+            None
+        }));
+        let mut delayed = session();
+        delayed["id"] = json!("new-session");
+        assert_eq!(first.finish_authentication(pending, delayed), Err(STALE));
+        assert!(!can_read(&first));
+        assert!(writer.get_current(&access_key("test", "account")).is_none());
+        // A second blocked sign-out gets no further lookup before the window closes.
+        let key = access_key("test", "closing");
+        assert!(writer.update_current(&key, |_| Some("old".into())));
+        assert!(writer.update_current("unrelated", |_| {
+            assert!(!second.authentication_access.as_ref().unwrap().revoke("test", "closing"));
+            None
+        }));
+        drop(second);
+        assert!(writer.get_current(&key).is_none());
+        drop((first, writer));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_missing_dialog_or_replaced_provider_cannot_authorize_a_session() {
         let (host, _peer) = ExtensionHost::silent(Inbox::default());
         let mut bridge = Session::new(host);
@@ -357,6 +555,6 @@ mod tests {
         bridge.start_authentication(5, "$unregisterAuthenticationProvider", &[json!("test")]).unwrap();
         bridge.start_authentication(6, register, &[details]).unwrap();
         assert_eq!(bridge.finish_authentication(create, session()), Err(STALE));
-        assert!(bridge.authentication.providers["test"].grants.is_empty());
+        assert!(bridge.authentication.pending.is_empty());
     }
 }
