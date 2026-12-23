@@ -11,6 +11,7 @@ mod inside;
 #[cfg(windows)]
 mod job;
 pub mod language_packs;
+mod main_thread_authentication;
 pub mod main_thread_bulk_edits;
 pub mod main_thread_configuration;
 pub mod main_thread_files;

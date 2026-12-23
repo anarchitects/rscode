@@ -1,0 +1,9 @@
+{
+	"name": "provider",
+	"displayName": "Authentication Test",
+	"publisher": "test",
+	"version": "0.0.1",
+	"engines": { "vscode": "^1.151.0" },
+	"main": "./extension.js",
+	"contributes": { "authentication": [{ "id": "synthetic", "label": "Synthetic" }] }
+}

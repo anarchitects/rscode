@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::console::format_console_entry;
 use crate::main_thread::{self, MainThread, PathOf, Waiting};
+use crate::main_thread_authentication::Authentication;
 use crate::main_thread_configuration::MainThreadConfiguration;
 use crate::main_thread_files::MainThreadFiles;
 use crate::main_thread_workspace::{MainThreadWorkspace, Outgoing};
@@ -251,11 +252,12 @@ pub struct Session {
     unawaited: HashSet<u32>,
     pub log: SessionLog,
     /// `IExtensionDescription`s by lowercase id, for `$getExtension`.
-    extensions: HashMap<String, Arc<Value>>,
+    pub(crate) extensions: HashMap<String, Arc<Value>>,
     /// `ExtensionDescriptionRegistry` version the host has, raised by each `$deltaExtensions`.
     extensions_version: u64,
     /// `_allRequestedActivateEvents`.
     requested_activation_events: HashSet<String>,
+    pub(crate) authentication: Authentication,
     extension_tests_req: Option<u32>,
     /// The window's settings; without it the host gets the registered defaults and writes are ignored.
     pub configuration: Option<MainThreadConfiguration>,
@@ -308,6 +310,7 @@ impl Session {
             extensions: HashMap::new(),
             extensions_version: 1,
             requested_activation_events: HashSet::new(),
+            authentication: Authentication::default(),
             extension_tests_req: None,
             configuration: None,
             storage: None,
@@ -538,7 +541,7 @@ impl Session {
     }
 
     fn send(&mut self, proxy: &str, method: &str, args: Vec<Arg>, cancellable: bool) -> u32 {
-        if std::env::var_os("EXTHOST_TRACE").is_some() {
+        if proxy != "ExtHostAuthentication" && std::env::var_os("EXTHOST_TRACE").is_some() {
             eprintln!("main> {proxy}.{method} {args:?}");
         }
         self.next_req += 1;
@@ -701,6 +704,16 @@ impl Session {
                 *self.log.host_calls.entry(format!("MainThreadWorkspace.{method}")).or_default() += 1;
                 self.workspace.as_mut().expect("checked by the match guard").start(req, &method, &args);
             }
+            Message::Request { req, rpc_id, method, args, .. } if proxy_name(rpc_id) == "MainThreadAuthentication" => {
+                self.host.send(rpc::encode(&Message::Acknowledged { req }));
+                *self.log.host_calls.entry(format!("MainThreadAuthentication.{method}")).or_default() += 1;
+                // Session-change events carry tokens. Never route them through the generic argument trace.
+                if std::env::var_os("RSCODE_EXPERIMENTAL_AUTHENTICATION").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    self.authentication_request(req, &method, args.into_iter().map(arg_value).collect());
+                } else {
+                    self.reply(req, Ok(if method == "$getAccounts" { json!([]) } else { Value::Null }));
+                }
+            }
             Message::Request { req, rpc_id, method, args, .. } => {
                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
                 let proxy = proxy_name(rpc_id);
@@ -725,6 +738,9 @@ impl Session {
                     Some(main_thread::Path::Blocking) | None => {}
                 }
                 self.serve(req, rpc_id, method, args);
+            }
+            reply @ (Message::ReplyOk { req, .. } | Message::ReplyErr { req, .. }) if self.authentication.awaits_reply(req) => {
+                self.authentication_reply(req, reply);
             }
             Message::ReplyOk { req, value } => {
                 if !self.unawaited.remove(&req) {
@@ -869,9 +885,8 @@ impl Session {
             ("MainThreadUrls", "$createAppUri") => return Reply::Json(app_uri(&arg(0))),
             // product.json has no `enableTelemetry`: upstream's NullTelemetryService drops extension events, and so does the port.
             ("MainThreadTelemetry", "$publicLog" | "$publicLog2") => {}
-            // No sign-in and no AI in the port: these APIs stay callable and report nothing.
+            // No AI in the port: these APIs stay callable and report nothing.
             ("MainThreadLanguageModelTools", "$getTools")
-            | ("MainThreadAuthentication", "$getAccounts")
             | ("MainThreadLanguageModels", "$selectChatModels")
             | (
                 "MainThreadChatAgents2",
